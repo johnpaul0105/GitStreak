@@ -45,9 +45,18 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
+      # The only step that sees secrets. Target repositories are never cloned or
+      # executed; they are changed through the GitHub Contents API.
       - name: Run GitStreak
         env:
           GITSTREAK_READ_TOKEN: ${{ secrets.GITSTREAK_READ_TOKEN }}
+          # Optional, multi-repository mode only: Contents read/write on the
+          # allowlisted target repositories. Unused in single-repository mode.
+          GITSTREAK_WRITE_TOKEN: ${{ secrets.GITSTREAK_WRITE_TOKEN }}
+          # Explicit opt-in for cross-repository writes: set the repository
+          # variable GITSTREAK_ENABLE_CROSS_REPO_WRITES to "true". Anything
+          # else keeps multi-repository runs in dry-run mode.
+          GITSTREAK_ALLOW_CROSS_REPO_WRITES: ${{ vars.GITSTREAK_ENABLE_CROSS_REPO_WRITES == 'true' }}
           GITSTREAK_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: python -m src.main --repo .
 

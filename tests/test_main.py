@@ -129,8 +129,9 @@ def test_late_scheduled_run_after_midnight_is_skipped(git_repos):
 
 
 def test_midnight_passing_during_run_creates_no_commit(git_repos):
+    # start, activity check, final recheck, then the clock passes midnight before the commit
     times = iter([RUN_TIME.replace(minute=59, second=50), RUN_TIME.replace(minute=59, second=55),
-                  RUN_TIME + timedelta(minutes=31)])
+                  RUN_TIME.replace(minute=59, second=57), RUN_TIME + timedelta(minutes=31)])
     config = parse_config({})
     result = run(config, make_settings(), ActivityChecker(FakeClient(), config),
                  CommitManager(git_repos["work"], config.commit), now=lambda: next(times), execution_id="t")

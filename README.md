@@ -9,6 +9,12 @@ stay off.
 GitStreak is built to **fail safe**. If it cannot reliably tell whether you
 pushed, it does not commit, and it tells you why.
 
+**v2 adds optional multi-repository mode** ([section 6](#6-multi-repository-mode-v2-optional)):
+instead of committing to this repository, GitStreak makes one clearly
+bot-authored maintenance update per day in one repository from an explicit
+allowlist. It is off by default; without it, GitStreak behaves exactly like
+Phase 1.
+
 | Situation | Result |
 | --- | --- |
 | You pushed today | `SKIPPED - Personal push detected` |
@@ -18,6 +24,7 @@ pushed, it does not commit, and it tells you why.
 | Already done today | `SKIPPED - Daily automation already completed.` |
 | Manual run with *dry run* ticked | Shows the decision and changes nothing |
 | Scheduled run delayed past midnight | `SKIPPED`: GitStreak never backdates |
+| Multi-repo write sent but its outcome is unknown | `UNCERTAIN` (exit code 3): the next run reconciles the same target |
 
 ---
 
@@ -48,6 +55,8 @@ src/main.py ── decision engine ───────────────
 | `src/time_utils.py` | UTC to Asia/Manila conversion, day windows, late-run and midnight handling |
 | `src/config.py` | Strict validation of `config.json` and environment variables |
 | `src/logger.py` | Logging that scrubs tokens from every line |
+| `src/multi_repo.py` | v2: target eligibility, selection, controller-state reservation, recovery |
+| `src/target_writer.py` | v2: Contents API writes (no clone), maintenance file and README block builders |
 
 **Changes from the suggested structure, and why**
 
@@ -74,10 +83,17 @@ Windows). There are no servers, databases or paid services.
     never written to Git config.
   * Pushing uses the workflow's built-in `GITHUB_TOKEN`, limited to
     `contents: write` on **this repository only**.
+  * In multi-repository mode only, `GITSTREAK_WRITE_TOKEN` gives write access
+    to the allowlisted targets. It goes only to target API calls and never
+    into Git config, URLs, files or logs.
+* Only the "Run GitStreak" step receives secrets. The daily workflow has no
+  `pull_request` trigger, and the test workflow receives no secrets.
 * No token is ever stored in the code. Every log line passes through a
   redaction filter, and GitHub also masks secrets in Actions logs.
-* The API client refuses to send the token to any host other than
-  `api.github.com`, even if a pagination link points elsewhere.
+* The API client refuses to send a token to any host other than
+  `api.github.com`, or over plain HTTP. Redirects and pagination links are
+  checked before they are followed. Python's built-in redirect handling,
+  which would forward the token, is switched off.
 * GitStreak never force-pushes and never overwrites a file (the record is
   created in exclusive mode). It commits only its own record file. It
   refuses to run when the branch has local unpushed commits or tracked
@@ -87,8 +103,8 @@ Windows). There are no servers, databases or paid services.
 
 ## 3. Deploy to GitHub (step by step)
 
-> Nothing in this project has been pushed anywhere yet. The steps below are
-> for you to run.
+> These are the steps for a first deployment. If your GitStreak repository
+> already exists, skip 3.1 and push the update instead.
 
 ### 3.1 Create the repository
 
@@ -164,7 +180,7 @@ for 23:30. Scheduled runs are never dry runs.
 | `schedule.early_tolerance_minutes` | `120` | A scheduled run this early still counts as today's run |
 | `monitoring.policy` | `conservative` | `conservative` commits only after a verified negative; `best_effort` also trusts an empty Events API (see RELIABILITY.md) |
 | `monitoring.repository_scan` | `true` | Enables the push-log scan that makes verified negatives possible |
-| `monitoring.qualifying_activity_types` | push, force_push, branch_creation, pr_merge | What counts as "you pushed" in the push log |
+| `monitoring.qualifying_activity_types` | push, force_push | What counts as "you pushed" in the push log. `branch_creation` (pushing a brand-new branch) and `pr_merge` (merging in the web UI) are opt-in; see RELIABILITY.md §2 |
 | `monitoring.excluded_repositories` | `[]` | `owner/name` entries to ignore |
 | `monitoring.bot_login_suffixes` | `["[bot]"]` | Actors treated as bots and ignored |
 | `monitoring.max_*_pages` | 3 / 10 / 3 | Pagination limits (100 items per page) |
@@ -174,6 +190,7 @@ for 23:30. Scheduled runs are never dry runs.
 | `commit.author_*` / `committer_*` | `github-actions[bot]` | Commit identity (see "Contributions" below) |
 | `retry.*` | 4 attempts, 2 s base, 60 s max | Backoff for network, 5xx and rate limits |
 | `fail_on_inconclusive` | `true` | Exit code 2 on INCONCLUSIVE so GitHub e-mails you |
+| `multi_repository.*` | disabled | v2 multi-repository mode, see section 6 |
 
 Unknown keys and invalid values are rejected before anything runs.
 
@@ -198,7 +215,152 @@ be yours, and GitHub buckets contributions by **UTC** day, not Manila day. So:
 
 Details and options are in [docs/RELIABILITY.md](docs/RELIABILITY.md#6-git-push-activity-vs-profile-contributions).
 
-## 6. Run locally
+## 6. Multi-repository mode (v2, optional)
+
+### What it does
+
+At 23:30 Manila time, if no personal push is found **and** every repository
+the read token can see was verified, GitStreak picks **one** repository from
+your allowlist and makes **one** small update there:
+
+* `maintenance_file` (default): writes `.gitstreak/maintenance.json` with the
+  date, the activity-check status, the checks actually performed, the bot
+  identity and the day's operation ID.
+* `readme`: replaces only the text between `<!-- GITSTREAK:START -->` and
+  `<!-- GITSTREAK:END -->` in an existing `README.md`. Everything else,
+  including line endings, stays byte-identical. Missing, duplicated or
+  reversed markers make the run fail without writing.
+
+The commit message is `chore: automated repository maintenance [YYYY-MM-DD]`,
+and the author and committer are `github-actions[bot]`. GitStreak never
+touches source code, never creates empty commits, never backdates, never
+force-pushes and never bypasses branch protection. Targets are changed
+through the GitHub API, so no target code, hooks or submodules run on the
+runner.
+
+**Safety rules**
+* Only repositories you list are ever written. Forks, archived repositories,
+  protected branches and repositories owned by someone else (unless the owner
+  is in `allowed_owners`) are skipped.
+* At most one target per Manila calendar day. Before writing, GitStreak
+  records a reservation in this repository (`.gitstreak/controller-state.json`).
+  Reruns finish that reservation and never pick a second target.
+* Activity and the local date are checked again right before the write.
+* A best-effort or inconclusive check never leads to a cross-repository write.
+
+### Sample configuration
+
+```json
+"multi_repository": {
+  "enabled": true,
+  "selection": "round_robin",
+  "update_method": "maintenance_file",
+  "write_token_type": "fine_grained_pat",
+  "allowed_owners": [],
+  "targets": [
+    "your-username/notes",
+    { "repository": "your-username/website", "branch": "maintenance", "alias": "site" },
+    { "repository": "your-username/docs", "update_method": "readme" }
+  ]
+}
+```
+
+* `selection`: `round_robin` (default, in list order), `random` (fixed for a
+  given day) or `least_recently_maintained`.
+* `branch`: leave it out to use the repository's default branch.
+* `alias`: the name used in state, logs and summaries. The default is a
+  hash-based `t-xxxxxxxxxx`. Private repository names never appear there.
+* Listing a repository here is how it opts in. Nothing is added automatically.
+  The monitoring scope (everything the read token sees) is separate from this
+  write allowlist.
+
+### Setup
+
+1. **Create the write token.** GitHub → Settings → Developer settings →
+   Fine-grained tokens → Generate new token:
+   * Repository access: **Only select repositories**. Pick exactly your
+     targets.
+   * Repository permissions: **Contents: Read and write**. Metadata: Read is
+     added automatically. Grant nothing else.
+2. **Add it as the secret** `GITSTREAK_WRITE_TOKEN` (Settings → Secrets and
+   variables → Actions → New repository secret). Never reuse the read token.
+3. **For README mode**, add these two lines to each target README yourself,
+   on their own lines:
+   ```
+   <!-- GITSTREAK:START -->
+   <!-- GITSTREAK:END -->
+   ```
+4. **Edit `config.json`**: set `"enabled": true`, list your targets, then
+   commit and push.
+5. **Dry run**: Actions → GitStreak Daily Auto-Push → Run workflow, with
+   **dry_run** ticked. The run summary shows every target with its eligible
+   or not and why, the proposed target, the only file that would change, and
+   the operation ID. Nothing is written anywhere.
+6. **Opt in to real writes**: Settings → Secrets and variables → Actions →
+   **Variables** tab → New repository variable
+   `GITSTREAK_ENABLE_CROSS_REPO_WRITES` = `true`. Until this variable is
+   `true`, multi-repository runs, including scheduled ones, stay dry runs.
+
+**Optional: GitHub App instead of a PAT.** With a personal token, GitHub
+shows *your account* as the pusher in the target's activity log. The commit
+author is still the bot, so it gives you no contribution credit. A GitHub App
+token makes the push fully bot-attributed. Install an App that has Contents:
+Read and write on the targets, set `"write_token_type":
+"github_app_installation"`, and add this before the "Run GitStreak" step:
+
+```yaml
+      - name: Mint target token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GITSTREAK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITSTREAK_APP_PRIVATE_KEY }}
+          owner: your-username
+          repositories: notes,website,docs
+```
+
+Then change that step's `GITSTREAK_WRITE_TOKEN` line to
+`${{ steps.app.outputs.token }}`.
+
+### Disable or roll back
+
+* **Stop cross-repository writes immediately**: set the variable
+  `GITSTREAK_ENABLE_CROSS_REPO_WRITES` to `false`, or delete it. No code
+  change is needed.
+* **Return to Phase 1 behaviour**: set `"enabled": false`.
+* **Stop everything**: Actions → GitStreak Daily Auto-Push → `...` → Disable
+  workflow. Revoke the tokens if you no longer need them.
+* **Undo a maintenance update** in a target: revert that commit on GitHub or
+  locally (`git revert <sha>`), or delete `.gitstreak/maintenance.json`. The
+  controller state can stay as it is.
+
+### Working locally on bot-updated repositories
+
+The bot adds commits to this repository (state) and to the targets. Before
+working in a clone, update it without creating merge commits:
+
+```powershell
+git pull --ff-only
+```
+
+If Git refuses, you have local commits. Run `git log --oneline origin/main..`
+to see them, then rebase (`git pull --rebase`) or push them first.
+
+### Limitations
+
+* Monitoring is scoped to what the read token can see. GitStreak never claims
+  account-wide certainty (see RELIABILITY.md).
+* A small race remains. You might push in the seconds between the final
+  recheck and the write, and the Events API can be hours late.
+* Writes to a target and to this repository are not atomic. If the outcome
+  of a target write cannot be established, the run ends `UNCERTAIN`, and the
+  next run reconciles the **same** target.
+* If this repository is public, `config.json` shows your target names. Keep
+  the controller private if any target is private.
+* `[skip ci]` is added to the commit body (set `skip_ci` to `false` to
+  remove it) so the update doesn't trigger the target's workflows.
+
+## 7. Run locally
 
 Python 3.10+ and Git are required.
 
@@ -218,7 +380,7 @@ checkout:
 Leave out `--dry-run` only if you really want a local run to commit and push
 with your own Git credentials.
 
-## 7. Tests
+## 8. Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
@@ -230,9 +392,14 @@ inconclusive coverage, a push the previous day, multiple and duplicate pushes,
 private repositories, bot activity, UTC to Manila conversion, the midnight
 boundary, late scheduled runs, duplicate execution, API failure, rate limits,
 an invalid token, dry runs, failed, rejected and concurrent pushes, push
-verification, config validation and token redaction.
+verification, config validation and token redaction. v2 adds: rotation,
+allowlist and eligibility, default and protected branches, missing write
+token, opt-in, global duplicate prevention, a crash between the target write
+and the controller update, competing runs, midnight, README marker safety,
+privacy, ambiguous writes, malformed API data, redirect safety and push
+de-duplication.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Message | Fix |
 | --- | --- |
@@ -243,10 +410,16 @@ verification, config validation and token redaction.
 | `Push failed (protected_branch)` | Branch protection (3.4) |
 | `Local branch ... has commits that are not on origin` | Only happens in local runs: push or reset your local commits first |
 | `started N minutes late, after local midnight` | GitHub delayed the scheduled run. See RELIABILITY.md §4 for an optional backup cron |
+| `Cross-repository writes are not opted in` | Set the `GITSTREAK_ENABLE_CROSS_REPO_WRITES` variable to `true` (6, step 6) |
+| `GITSTREAK_WRITE_TOKEN is not set` / `does not look like a ...` | Add the write secret, or fix `write_token_type` |
+| `No eligible target repository` | Read the targets table in the run summary: fork, archived, protected, not accessible or third-party |
+| `UNCERTAIN - Write outcome unknown` | Just rerun later. It reconciles the same target and never writes twice |
+| `Today's reserved target is no longer in the allowlist` | Put it back, or wait until tomorrow |
 
-## 9. Roadmap
+## 10. Roadmap
 
-Phase 1 (this) is core automation. Next phases: 2 webhooks and better
+Phase 1 is core automation. v2 (this) adds multi-repository mode and
+reliability fixes. Next phases: 2 webhooks and better
 detection, 3 a web dashboard, 4 analytics, 5 notifications, 6 multi-account
 support. The activity sources sit behind a small client interface, and the
 outcome and report objects are plain JSON, so later phases can add sources,

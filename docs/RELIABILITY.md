@@ -43,6 +43,28 @@ reached any repository the token can see today. That is the
 `no_push_verified` status, and the only negative that the default
 **conservative** policy acts on.
 
+### What counts as a push (qualifying activity)
+
+By default only `push` and `force_push` entries in a repository's push log
+count. Two other types are opt-in through
+`monitoring.qualifying_activity_types`:
+
+* `branch_creation`: pushing a brand-new branch is logged as a branch
+  creation rather than a push. With the default setting, a day on which you
+  only created new branches counts as "no push" in the push log. The Events
+  API may still report it as a PushEvent, and PushEvents are always counted.
+* `pr_merge`: merging a pull request in the web UI is not a git push by you,
+  so it is not counted by default.
+
+GitStreak fails closed on data it cannot read. Malformed timestamps, events
+without an actor or payload, repository entries without `pushed_at`, and a
+repository listing that is not sorted by push time all give `FAILED`, never
+"no push".
+
+Pushes are de-duplicated by (repository, ref, head SHA) across the two
+sources. The same SHA pushed to two branches counts as two pushes, and
+distinct pushes seen by one source are never merged.
+
 ### Coverage gaps that remain (always reported in the run summary)
 
 * Repositories the token cannot read. These include other owners' private
@@ -143,6 +165,46 @@ reach. For near-complete, real-time coverage of authorized repositories:
 
 This needs a server or serverless endpoint, so it is out of scope for Phase 1.
 
+## 8. Multi-repository mode: guarantees and limits
+
+* **Scope, not certainty.** A cross-repository write needs a *verified*
+  negative: the complete push-log scan of every repository the read token
+  sees, plus an empty Events API. `best_effort` and inconclusive results
+  never write. That is still not account-wide certainty (see §2).
+* **Unavoidable race.** Activity and the local date are rechecked right
+  before the write, but you could push in the seconds in between, and the
+  Events API can lag by hours. The worst case is one redundant bot commit on
+  a day you did push.
+* **Reservation before write.** The controller repository records
+  `{date, target alias, operation ID, status}` first, with a fast-forward-only
+  push that acts as compare-and-swap. A competing run that loses the race
+  adopts the winner's reservation. Manual dry runs never write state.
+* **Compare-and-swap on the target.** The Contents API `PUT` carries the blob
+  SHA read just before. GitHub documents 409 (conflict) and 422 (validation)
+  failures. GitStreak re-reads once on 409/422 and otherwise fails without a
+  fallback target.
+* **Ambiguous outcomes.** Writes are never retried automatically. On a
+  timeout, network error or 5xx, GitStreak reads the target file back. If the
+  day's operation ID is there, the write landed. If not, the run is
+  `UNCERTAIN`, the reservation is kept, and the next run reconciles the
+  **same** target.
+* **Verification.** Success needs the compare API to show the commit on the
+  branch (`ahead` or `identical`, with `behind_by` 0) and the commit to touch
+  exactly the one allowed file. Only then are completion and rotation
+  recorded.
+* **Not atomic.** The target write and the controller update are separate
+  operations. A crash between them leaves `reserved`, and the next run finds
+  the operation ID on the target and records completion without writing
+  again.
+* **Privacy.** State, summaries and run logs use aliases for private
+  targets. `config.json` itself lists target names, so keep the controller
+  repository private if any target is private. Public repositories expose
+  Actions logs and artifacts to anyone who can read the repository.
+* **Attribution.** Commits are authored and committed as
+  `github-actions[bot]` and give no personal contribution credit. With a
+  personal access token, GitHub still records your account as the pusher in
+  the target's push log. A GitHub App installation token avoids that.
+
 ## Sources
 
 * REST API, activity events: https://docs.github.com/en/rest/activity/events
@@ -151,4 +213,8 @@ This needs a server or serverless endpoint, so it is out of scope for Phase 1.
 * Fine-grained token permissions: https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens
 * Contributions on your profile (UTC): https://docs.github.com/en/account-and-profile/concepts/contributions-on-your-profile
 * Why contributions don't show up: https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-github-profile/managing-contribution-settings-on-your-profile/why-are-my-contributions-not-showing-up-on-my-profile
+* Create or update file contents: https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents
+* Compare two commits: https://docs.github.com/en/rest/commits/commits#compare-two-commits
+* Get a branch (`protected`): https://docs.github.com/en/rest/branches/branches#get-a-branch
+* Redirects: https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api
 * Schedule trigger: https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#schedule

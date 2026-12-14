@@ -12,6 +12,7 @@ Two kinds of settings exist:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,11 @@ ACTIVITY_TYPES = (
     "merge_queue_merge",
 )
 TRIGGERS = ("schedule", "workflow_dispatch", "local")
+UPDATE_METHODS = ("maintenance_file", "readme")
+SELECTIONS = ("round_robin", "random", "least_recently_maintained")
+WRITE_TOKEN_TYPES = ("fine_grained_pat", "github_app_installation")
+_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 
 _BRANCH_RE = re.compile(r"^(?!/)(?!.*//)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/\-]{1,200}(?<![/.])$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
@@ -64,7 +70,7 @@ class MonitoringConfig:
     max_event_pages: int = 3
     max_repository_pages: int = 10
     max_activity_pages: int = 3
-    qualifying_activity_types: Tuple[str, ...] = ("push", "force_push", "branch_creation", "pr_merge")
+    qualifying_activity_types: Tuple[str, ...] = ("push", "force_push")
     excluded_repositories: Tuple[str, ...] = ()
     bot_login_suffixes: Tuple[str, ...] = ("[bot]",)
 
@@ -79,6 +85,45 @@ class CommitConfig:
     author_email: str = "41898282+github-actions[bot]@users.noreply.github.com"
     committer_name: str = "github-actions[bot]"
     committer_email: str = "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+def default_alias(repository: str) -> str:
+    """Stable, non-reversible-looking alias used instead of the repo name in
+    state files, logs and summaries."""
+    return "t-" + hashlib.sha256(repository.lower().encode("utf-8")).hexdigest()[:10]
+
+
+@dataclass(frozen=True)
+class TargetConfig:
+    repository: str
+    branch: str = ""  # empty: discover the repository's default branch
+    alias: str = ""
+    update_method: str = ""  # empty: use MultiRepoConfig.update_method
+
+    @property
+    def safe_alias(self) -> str:
+        return self.alias or default_alias(self.repository)
+
+
+@dataclass(frozen=True)
+class MultiRepoConfig:
+    enabled: bool = False
+    selection: str = "round_robin"
+    update_method: str = "maintenance_file"
+    write_token_type: str = "fine_grained_pat"
+    allowed_owners: Tuple[str, ...] = ()  # extra owners besides the authenticated user
+    targets: Tuple[TargetConfig, ...] = ()
+    state_path: str = ".gitstreak/controller-state.json"
+    maintenance_path: str = ".gitstreak/maintenance.json"
+    readme_path: str = "README.md"
+    commit_message_template: str = "chore: automated repository maintenance [{date}]"
+    skip_ci: bool = True
+
+    def method_for(self, target: TargetConfig) -> str:
+        return target.update_method or self.update_method
+
+    def path_for(self, target: TargetConfig) -> str:
+        return self.readme_path if self.method_for(target) == "readme" else self.maintenance_path
 
 
 @dataclass(frozen=True)
@@ -98,6 +143,7 @@ class Config:
     retry: RetryConfig = field(default_factory=RetryConfig)
     fail_on_inconclusive: bool = True
     api_url: str = "https://api.github.com"
+    multi_repository: MultiRepoConfig = field(default_factory=MultiRepoConfig)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -163,6 +209,25 @@ def validate_timezone(name: str) -> str:
             "(on Windows, install the 'tzdata' package)."
         ) from exc
     return name
+
+
+def _rel_path(section: str, key: str, value: Any) -> str:
+    rd = _str(section, key, value).replace("\\", "/").strip("/")
+    parts = rd.split("/")
+    if not rd or parts[0] == ".git" or any(p in ("", ".", "..") for p in parts) or ":" in rd:
+        raise ConfigError(f"'{section}.{key}' must be a relative path inside the repository")
+    return rd
+
+
+def _message_template(section: str, key: str, template: Any) -> str:
+    template = _str(section, key, template)
+    if "{date}" not in template or "\n" in template:
+        raise ConfigError(f"'{section}.{key}' must be one line and contain '{{date}}'")
+    try:
+        template.format(date="2000-01-01")
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ConfigError(f"'{section}.{key}' may only use the '{{date}}' placeholder") from exc
+    return template
 
 
 def _parse_schedule(data: Mapping[str, Any]) -> ScheduleConfig:
@@ -232,18 +297,8 @@ def _parse_commit(data: Mapping[str, Any]) -> CommitConfig:
     if not re.match(r"^[A-Za-z0-9_.\-]{1,100}$", remote):
         raise ConfigError("'commit.remote' must be a simple remote name such as 'origin'")
 
-    record_dir = _str("commit", "record_directory", data.get("record_directory", d.record_directory))
-    rd = record_dir.replace("\\", "/").strip("/")
-    if not rd or rd.startswith(".git") or any(p in ("", ".", "..") for p in rd.split("/")) or ":" in rd:
-        raise ConfigError("'commit.record_directory' must be a relative path inside the repository")
-
-    template = _str("commit", "message_template", data.get("message_template", d.message_template))
-    if "{date}" not in template or "\n" in template:
-        raise ConfigError("'commit.message_template' must be one line and contain '{date}'")
-    try:
-        template.format(date="2000-01-01")
-    except (KeyError, IndexError, ValueError) as exc:
-        raise ConfigError("'commit.message_template' may only use the '{date}' placeholder") from exc
+    rd = _rel_path("commit", "record_directory", data.get("record_directory", d.record_directory))
+    template = _message_template("commit", "message_template", data.get("message_template", d.message_template))
 
     values = {}
     for key in ("author_name", "committer_name"):
@@ -259,6 +314,72 @@ def _parse_commit(data: Mapping[str, Any]) -> CommitConfig:
 
     return CommitConfig(
         branch=branch, remote=remote, record_directory=rd, message_template=template, **values
+    )
+
+
+def _parse_multi(data: Mapping[str, Any]) -> MultiRepoConfig:
+    sec = "multi_repository"
+    _check_keys(sec, data, tuple(MultiRepoConfig.__dataclass_fields__))
+    d = MultiRepoConfig()
+
+    def choice(key: str, options: Tuple[str, ...]) -> str:
+        v = _str(sec, key, data.get(key, getattr(d, key)))
+        if v not in options:
+            raise ConfigError(f"'{sec}.{key}' must be one of: {', '.join(options)}")
+        return v
+
+    enabled = _bool(sec, "enabled", data.get("enabled", d.enabled))
+    update_method = choice("update_method", UPDATE_METHODS)
+    owners = _str_list(sec, "allowed_owners", data.get("allowed_owners", []))
+    for o in owners:
+        if not _OWNER_RE.match(o):
+            raise ConfigError(f"'{sec}.allowed_owners' entry '{o}' is not a valid owner name")
+
+    raw_targets = data.get("targets", [])
+    if not isinstance(raw_targets, list):
+        raise ConfigError(f"'{sec}.targets' must be a list")
+    targets = []
+    seen_repos, seen_aliases = set(), set()
+    for i, t in enumerate(raw_targets):
+        where = f"{sec}.targets[{i}]"
+        if isinstance(t, str):
+            t = {"repository": t}
+        _check_keys(where, t, tuple(TargetConfig.__dataclass_fields__))
+        repo = _str(where, "repository", t.get("repository", ""))
+        if not _REPO_RE.match(repo) or repo.endswith((".", ".git")):
+            raise ConfigError(f"'{where}.repository' must be an exact 'owner/name' identifier")
+        branch = _str(where, "branch", t.get("branch", ""))
+        if branch and not _BRANCH_RE.match(branch):
+            raise ConfigError(f"'{where}.branch' is not a valid branch name")
+        alias = _str(where, "alias", t.get("alias", ""))
+        if alias and not _ALIAS_RE.match(alias):
+            raise ConfigError(f"'{where}.alias' must be lowercase letters, digits and dashes (max 40)")
+        method = _str(where, "update_method", t.get("update_method", ""))
+        if method and method not in UPDATE_METHODS:
+            raise ConfigError(f"'{where}.update_method' must be one of: {', '.join(UPDATE_METHODS)}")
+        target = TargetConfig(repository=repo, branch=branch, alias=alias, update_method=method)
+        if repo.lower() in seen_repos or target.safe_alias in seen_aliases:
+            raise ConfigError(f"'{where}' duplicates another target or alias")
+        seen_repos.add(repo.lower())
+        seen_aliases.add(target.safe_alias)
+        targets.append(target)
+    if enabled and not targets:
+        raise ConfigError(f"'{sec}.enabled' is true but 'targets' is empty: list each repository explicitly")
+
+    return MultiRepoConfig(
+        enabled=enabled,
+        selection=choice("selection", SELECTIONS),
+        update_method=update_method,
+        write_token_type=choice("write_token_type", WRITE_TOKEN_TYPES),
+        allowed_owners=tuple(o.lower() for o in owners),
+        targets=tuple(targets),
+        state_path=_rel_path(sec, "state_path", data.get("state_path", d.state_path)),
+        maintenance_path=_rel_path(sec, "maintenance_path", data.get("maintenance_path", d.maintenance_path)),
+        readme_path=_rel_path(sec, "readme_path", data.get("readme_path", d.readme_path)),
+        commit_message_template=_message_template(
+            sec, "commit_message_template", data.get("commit_message_template", d.commit_message_template)
+        ),
+        skip_ci=_bool(sec, "skip_ci", data.get("skip_ci", d.skip_ci)),
     )
 
 
@@ -284,7 +405,8 @@ def parse_config(data: Mapping[str, Any]) -> Config:
     """Validate a decoded ``config.json`` mapping and build a :class:`Config`."""
     _check_keys(
         "config", data,
-        ("$comment", "timezone", "schedule", "monitoring", "commit", "retry", "fail_on_inconclusive", "api_url"),
+        ("$comment", "timezone", "schedule", "monitoring", "commit", "retry", "fail_on_inconclusive", "api_url",
+         "multi_repository"),
     )
     d = Config()
     tz = validate_timezone(_str("config", "timezone", data.get("timezone", d.timezone)))
@@ -301,6 +423,7 @@ def parse_config(data: Mapping[str, Any]) -> Config:
             "config", "fail_on_inconclusive", data.get("fail_on_inconclusive", d.fail_on_inconclusive)
         ),
         api_url=api_url,
+        multi_repository=_parse_multi(data.get("multi_repository", {})),
     )
 
 
@@ -331,6 +454,8 @@ class RuntimeSettings:
     repository: Optional[str]
     step_summary_path: Optional[str]
     in_github_actions: bool
+    write_token: Optional[str] = None  # GITSTREAK_WRITE_TOKEN: target repositories only
+    allow_cross_repo_writes: bool = False  # explicit opt-in (GITSTREAK_ALLOW_CROSS_REPO_WRITES)
 
 
 def parse_bool(name: str, value: Optional[str], default: bool = False) -> bool:
@@ -390,6 +515,13 @@ def load_runtime_settings(env: Mapping[str, str] = os.environ, dry_run_override:
     if dry_run_override is not None:
         dry_run = dry_run or dry_run_override
 
+    write_token = (env.get("GITSTREAK_WRITE_TOKEN") or "").strip() or None
+    if write_token and any(c.isspace() for c in write_token):
+        raise ConfigError("GITSTREAK_WRITE_TOKEN contains whitespace; re-copy the token")
+    if write_token and write_token == token:
+        raise ConfigError("GITSTREAK_WRITE_TOKEN must be a different token from GITSTREAK_READ_TOKEN")
+    allow_writes = parse_bool("GITSTREAK_ALLOW_CROSS_REPO_WRITES", env.get("GITSTREAK_ALLOW_CROSS_REPO_WRITES"))
+
     repository = env.get("GITHUB_REPOSITORY") or None
     if repository and not _REPO_RE.match(repository):
         raise ConfigError("GITHUB_REPOSITORY has an unexpected format")
@@ -403,4 +535,6 @@ def load_runtime_settings(env: Mapping[str, str] = os.environ, dry_run_override:
         repository=repository,
         step_summary_path=env.get("GITHUB_STEP_SUMMARY") or None,
         in_github_actions=in_actions,
+        write_token=write_token,
+        allow_cross_repo_writes=allow_writes,
     )

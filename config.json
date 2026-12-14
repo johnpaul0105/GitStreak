@@ -12,7 +12,7 @@
     "max_event_pages": 3,
     "max_repository_pages": 10,
     "max_activity_pages": 3,
-    "qualifying_activity_types": ["push", "force_push", "branch_creation", "pr_merge"],
+    "qualifying_activity_types": ["push", "force_push"],
     "excluded_repositories": [],
     "bot_login_suffixes": ["[bot]"]
   },
@@ -33,5 +33,16 @@
     "request_timeout_seconds": 20
   },
   "fail_on_inconclusive": true,
-  "api_url": "https://api.github.com"
+  "api_url": "https://api.github.com",
+  "multi_repository": {
+    "enabled": true,
+    "selection": "random",
+    "update_method": "maintenance_file",
+    "write_token_type": "fine_grained_pat",
+    "allowed_owners": [],
+    "targets": [
+      "johnpaul0105/Calculator-of-water-bill",
+      "johnpaul0105/LMS"
+    ]
+  }
 }

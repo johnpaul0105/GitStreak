@@ -211,14 +211,76 @@ class CommitManager:
             raise PushRejectedError(f"git push was rejected ({reason}): {detail}", reason)
 
     def verify_push(self, branch: str, sha: str) -> bool:
+        """True if the remote branch is at ``sha`` or contains it (another
+        commit may legitimately land on top between our push and this check)."""
         proc = self._git("ls-remote", "--heads", self.remote, f"refs/heads/{branch}", check=False)
         if proc.returncode != 0:
             return False
+        remote_head = ""
         for line in proc.stdout.splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[1] == f"refs/heads/{branch}":
-                return parts[0] == sha
-        return False
+                remote_head = parts[0]
+        if not remote_head:
+            return False
+        if remote_head == sha:
+            return True
+        fetch = self._git("fetch", "--no-tags", self.remote, f"+refs/heads/{branch}:{self._remote_ref(branch)}", check=False)
+        if fetch.returncode != 0:
+            return False
+        return self._is_ancestor(sha, self._remote_ref(branch))
+
+    # -- managed files (controller state) ---------------------------------
+
+    def read_remote_file(self, branch: str, relpath: str) -> Optional[str]:
+        """Content of ``relpath`` on the fetched remote branch, or None if absent."""
+        spec = f"{self._remote_ref(branch)}:{relpath}"
+        if self._git("cat-file", "-e", spec, check=False).returncode != 0:
+            return None
+        return self._git("show", spec).stdout
+
+    def commit_managed_file(self, relpath: str, content: str, message: str, body: str) -> CommitResult:
+        """Create or replace a file GitStreak owns (never a project file) and
+        commit only that path. Refuses to create an empty commit."""
+        path = self.repo_path / relpath
+        old = path.read_text(encoding="utf-8") if path.exists() else None
+        if old == content:
+            raise GitError(f"{relpath} is unchanged; refusing to create an empty commit")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        env = {
+            "GIT_AUTHOR_NAME": self.config.author_name,
+            "GIT_AUTHOR_EMAIL": self.config.author_email,
+            "GIT_COMMITTER_NAME": self.config.committer_name,
+            "GIT_COMMITTER_EMAIL": self.config.committer_email,
+        }
+        tracked = self._git("ls-files", "--error-unmatch", "--", relpath, check=False).returncode == 0
+        try:
+            self._git("add", "--", relpath)
+            self._git("commit", "--quiet", "--only", "-m", message, "-m", body, "--", relpath, env=env)
+        except GitError:
+            self._restore(relpath, tracked)
+            raise
+        sha = self._git("rev-parse", "HEAD").stdout.strip()
+        return CommitResult(sha=sha, record_path=relpath, message=message)
+
+    def rollback_managed(self, commit: CommitResult) -> None:
+        head = self._git("rev-parse", "HEAD", check=False).stdout.strip()
+        if head == commit.sha:
+            self._git("reset", "--quiet", "--mixed", "HEAD~1", check=False)
+        tracked = self._git("cat-file", "-e", f"HEAD:{commit.record_path}", check=False).returncode == 0
+        self._restore(commit.record_path, tracked)
+
+    def _restore(self, relpath: str, tracked: bool) -> None:
+        self._git("reset", "--quiet", "--", relpath, check=False)
+        if tracked:
+            self._git("checkout", "--quiet", "HEAD", "--", relpath, check=False)
+        else:
+            try:
+                (self.repo_path / relpath).unlink()
+            except FileNotFoundError:
+                pass
 
     def rollback(self, commit: CommitResult) -> None:
         """Undo our own unpushed commit (only if HEAD is still that commit)."""

@@ -66,8 +66,10 @@ class PushRecord:
     activity_type: str = "push"
 
     @property
-    def key(self) -> Tuple[str, str]:
-        return (self.repository.lower(), self.head_sha or f"{self.source}:{self.pushed_at.isoformat()}")
+    def key(self) -> Tuple[str, str, str]:
+        # Same SHA pushed to two refs = two pushes; only the same ref+SHA
+        # seen by both sources is treated as one push (see merge_pushes).
+        return (self.repository.lower(), self.ref, self.head_sha or f"{self.source}:{self.pushed_at.isoformat()}")
 
     @property
     def display_repository(self) -> str:
@@ -147,6 +149,35 @@ class ActivityClient(Protocol):
     def repo_activity_pages(self, full_name: str, actor: str, time_period: str, max_pages: int) -> Iterable[Page]: ...
 
 
+class MalformedDataError(ValueError):
+    """GitHub returned data GitStreak cannot interpret safely (fail closed)."""
+
+
+def _ts(value: Any, what: str) -> datetime:
+    try:
+        dt = parse_github_timestamp(value) if isinstance(value, str) else None
+    except ValueError:
+        dt = None
+    if dt is None:
+        raise MalformedDataError(f"malformed or missing timestamp in {what}")
+    return dt
+
+
+def merge_pushes(pushes: Iterable[PushRecord]) -> List[PushRecord]:
+    """De-duplicate across sources without merging distinct pushes.
+
+    Pushes are grouped by (repository, ref, head SHA). Within a group the
+    source that saw the most pushes wins, so N distinct pushes stay N even
+    if the other source saw some of them too."""
+    groups: Dict[Tuple[str, str, str], Dict[str, List[PushRecord]]] = {}
+    for push in pushes:
+        groups.setdefault(push.key, {}).setdefault(push.source, []).append(push)
+    merged: List[PushRecord] = []
+    for per_source in groups.values():
+        merged.extend(max(per_source.values(), key=len))
+    return sorted(merged, key=lambda p: p.pushed_at)
+
+
 def _login(obj: Any) -> str:
     if isinstance(obj, dict):
         return str(obj.get("login") or "")
@@ -210,11 +241,7 @@ class ActivityChecker:
             repos = SourceResult("repository_scan", enabled=False, notes=["Disabled in config.json"])
         report.sources["repository_scan"] = repos
 
-        # Merge and de-duplicate pushes from both sources.
-        merged: Dict[Tuple[str, str], PushRecord] = {}
-        for push in events.pushes + repos.pushes:
-            merged.setdefault(push.key, push)
-        report.pushes = sorted(merged.values(), key=lambda p: p.pushed_at)
+        report.pushes = merge_pushes(events.pushes + repos.pushes)
 
         report.status, report.reason = self._decide(report)
         return report
@@ -260,9 +287,9 @@ class ActivityChecker:
                 has_more = page.has_next
                 for event in page.items:
                     stats["events"] += 1
-                    created = parse_github_timestamp(event.get("created_at"))
-                    if created is None:
-                        continue
+                    if not isinstance(event, dict):
+                        raise MalformedDataError("event is not an object")
+                    created = _ts(event.get("created_at"), "event")
                     if created < start:
                         reached_older = True
                         continue
@@ -271,13 +298,15 @@ class ActivityChecker:
                     stats["push_events_in_window"] += 1
                     actor = _login(event.get("actor"))
                     repo_name = str((event.get("repo") or {}).get("name") or "")
+                    payload = event.get("payload")
+                    if not actor or not repo_name or not isinstance(payload, dict):
+                        raise MalformedDataError("PushEvent without actor, repository or payload")
                     if not self._is_personal(actor, username):
                         stats["ignored_bot_or_other_actor"] += 1
                         continue
                     if self._is_excluded(repo_name):
                         stats["ignored_excluded_repo"] += 1
                         continue
-                    payload = event.get("payload") or {}
                     result.pushes.append(
                         PushRecord(
                             source="events_api",
@@ -300,7 +329,10 @@ class ActivityChecker:
         except GitHubError as exc:
             result.error = str(exc)
             return result
-        except (ValueError, TypeError, KeyError) as exc:
+        except MalformedDataError as exc:
+            result.error = f"malformed Events API data: {exc}"
+            return result
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
             result.error = f"unexpected event data: {exc.__class__.__name__}"
             return result
 
@@ -322,21 +354,32 @@ class ActivityChecker:
         stats = {"repositories_listed": 0, "pushed_in_window": 0, "checked": 0, "inaccessible": 0, "excluded": 0}
         candidates: List[Dict[str, Any]] = []
         listing_complete = False
+        previous: Optional[datetime] = None
         try:
             for page in self._client.user_repo_pages(self._mon.max_repository_pages):
+                older_seen = False
+                # Read the whole page (not just up to the first old repo) so the
+                # "sorted by pushed_at" assumption is checked, not trusted.
                 for repo in page.items:
                     stats["repositories_listed"] += 1
-                    pushed_at = parse_github_timestamp(repo.get("pushed_at"))
-                    if pushed_at is None:
-                        continue  # empty repository, never pushed
+                    if not isinstance(repo, dict) or not repo.get("full_name") or "pushed_at" not in repo:
+                        raise MalformedDataError("repository entry without full_name or pushed_at")
+                    if repo["pushed_at"] is None:
+                        continue  # never pushed
+                    pushed_at = _ts(repo["pushed_at"], "repository listing")
+                    if previous is not None and pushed_at > previous:
+                        raise MalformedDataError("repository listing is not sorted by push time; inventory unreliable")
+                    previous = pushed_at
                     if pushed_at < start:
-                        listing_complete = True  # sorted by pushed desc: the rest are older
-                        break
+                        older_seen = True
+                        continue
                     candidates.append(repo)
-                if listing_complete:
-                    break
-                if not page.has_next:
+                if older_seen or not page.has_next:
                     listing_complete = True
+                    break
+        except MalformedDataError as exc:
+            result.error = f"repository inventory unusable: {exc}"
+            return result
         except AuthenticationError as exc:
             result.error = f"authentication failed listing repositories: {exc}"
             return result
@@ -374,6 +417,9 @@ class ActivityChecker:
             except AuthenticationError as exc:
                 result.error = f"authentication failed reading activity: {exc}"
                 return result
+            except MalformedDataError as exc:
+                result.error = f"push log of {label} unusable: {exc}"
+                return result
             except AccessDeniedError:
                 stats["inaccessible"] += 1
                 all_checked = False
@@ -408,9 +454,9 @@ class ActivityChecker:
         for page in self._client.repo_activity_pages(full_name, username, time_period, self._mon.max_activity_pages):
             has_more = page.has_next
             for item in page.items:
-                ts = parse_github_timestamp(item.get("timestamp"))
-                if ts is None:
-                    continue
+                if not isinstance(item, dict):
+                    raise MalformedDataError("activity entry is not an object")
+                ts = _ts(item.get("timestamp"), "repository activity")
                 if ts < start:
                     reached_older = True
                     continue

@@ -12,6 +12,8 @@ SKIPPED         0          Personal push found / already done / missed window
 DRY_RUN         0          Dry run: would have created the maintenance commit
 INCONCLUSIVE    2 (or 0)   Coverage too weak to prove "no push"; nothing pushed
 FAILED          1          An error stopped the run safely; nothing pushed
+UNCERTAIN       3          A target write may or may not have landed; the next
+                           run reconciles the same target (multi-repo mode)
 ==============  =========  ===================================================
 
 ``INCONCLUSIVE`` exits with 2 when ``fail_on_inconclusive`` is true (default),
@@ -36,6 +38,8 @@ from .activity_checker import ActivityChecker, ActivityReport, CheckStatus
 from .commit_manager import CommitManager, CommitResult, GitError, PushRejectedError
 from .config import Config, ConfigError, RuntimeSettings, load_config, load_runtime_settings, read_dotenv
 from .github_service import GitHubClient
+from .multi_repo import MultiRepoRun
+from .target_writer import TargetAPI
 from .logger import actions_annotation, get_logger, redact, register_secret, setup_logging
 from .time_utils import local_date, now_utc, resolve_target_day, to_local
 
@@ -46,6 +50,7 @@ class Outcome(str, enum.Enum):
     DRY_RUN = "DRY_RUN"
     INCONCLUSIVE = "INCONCLUSIVE"
     FAILED = "FAILED"
+    UNCERTAIN = "UNCERTAIN"
 
 
 @dataclass
@@ -62,6 +67,8 @@ class RunResult:
     def exit_code(self, fail_on_inconclusive: bool) -> int:
         if self.outcome is Outcome.FAILED:
             return 1
+        if self.outcome is Outcome.UNCERTAIN:
+            return 3
         if self.outcome is Outcome.INCONCLUSIVE:
             return 2 if fail_on_inconclusive else 0
         return 0
@@ -144,6 +151,7 @@ def run(
     commits: CommitManager,
     now: Callable[[], datetime] = now_utc,
     execution_id: Optional[str] = None,
+    target_api: Optional[TargetAPI] = None,
 ) -> RunResult:
     log = get_logger("main")
     started = now()
@@ -169,6 +177,10 @@ def run(
     result.details["local_start_time"] = to_local(started, tz).isoformat(timespec="seconds")
     if target.missed_window:
         return finish(Outcome.SKIPPED, target.reason)
+
+    if config.multi_repository.enabled:
+        outcome, message = MultiRepoRun(config, settings, checker, commits, target_api, now, result.details).run(day)
+        return finish(Outcome(outcome), message)
 
     # 2. Repository ready and up to date with the remote?
     try:
@@ -205,6 +217,14 @@ def run(
             f"No personal push found ({report.status.value}). Would create and push "
             f"'{message}' to {branch}. Repository not modified.",
         )
+
+    # Recheck immediately before the remote write to narrow the race window.
+    recheck = checker.check(day, now())
+    if recheck.status is CheckStatus.PUSH_DETECTED:
+        return finish(Outcome.SKIPPED, f"Personal push detected on the final recheck ({recheck.personal_push_count}).")
+    if recheck.status not in (CheckStatus.NO_PUSH_VERIFIED, CheckStatus.NO_PUSH_BEST_EFFORT):
+        outcome = Outcome.FAILED if recheck.status is CheckStatus.FAILED else Outcome.INCONCLUSIVE
+        return finish(outcome, f"Final recheck before the push did not confirm the result. {recheck.reason}")
 
     return _commit_and_push(config, settings, commits, report, branch, message, result, now, log)
 
@@ -311,9 +331,24 @@ def render_summary(result: RunResult) -> str:
         for name, src in activity["sources"].items():
             state = "disabled" if not src["enabled"] else ("error" if src["error"] else ("complete" if src["complete"] else "partial"))
             lines.append(f"| Source `{name}` | {state} |")
+    proposed = result.details.get("proposed_change")
+    if proposed:
+        lines += [
+            f"| Mode | multi-repository (cross-repo writes {'ENABLED' if result.details.get('cross_repo_writes_enabled') else 'disabled'}) |",
+            f"| Target | {proposed['target']} ({proposed['branch']}) |",
+            f"| Allowed file change | `{proposed['path']}` ({proposed['method']}) |",
+            f"| Operation ID | `{proposed['operation_id']}` |",
+        ]
     if "commit_sha" in result.details:
         lines.append(f"| Commit | `{result.details['commit_sha']}` |")
         lines.append(f"| Push verified | {'yes' if result.details.get('push_verified') else 'NO'} |")
+    targets = result.details.get("targets")
+    if targets:
+        lines += ["", "**Targets**", "", "| Target | Eligible | Reason |", "| --- | --- | --- |"]
+        lines += [f"| {t['target']} | {'yes' if t['eligible'] else 'no'} | {t['reason'] or '-'} |" for t in targets]
+    for key in ("notice", "write_token_note"):
+        if result.details.get(key):
+            lines += ["", f"> {result.details[key]}"]
     if activity and activity["sources"]:
         notes = [n for s in activity["sources"].values() for n in s["notes"]]
         if notes:
@@ -335,6 +370,7 @@ def emit_outputs(result: RunResult, settings: Optional[RuntimeSettings], runs_di
     if settings and settings.in_github_actions:
         level = {
             Outcome.FAILED: "error",
+            Outcome.UNCERTAIN: "error",
             Outcome.INCONCLUSIVE: "warning",
         }.get(result.outcome, "notice")
         print(actions_annotation(level, result.headline))
@@ -380,6 +416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     register_secret(settings.read_token)
+    if settings.write_token:
+        register_secret(settings.write_token)
     log.info("GitStreak %s | trigger=%s | dry_run=%s | timezone=%s | policy=%s",
              __version__, settings.trigger, settings.dry_run, config.timezone, config.monitoring.policy)
 
@@ -387,7 +425,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         client = GitHubClient(settings.read_token, config.retry, api_url=config.api_url)
         checker = ActivityChecker(client, config)
         commits = CommitManager(repo, config.commit)
-        result = run(config, settings, checker, commits)
+        target_api = None
+        if config.multi_repository.enabled:
+            # The write token only ever reaches target-repository API calls.
+            target_api = TargetAPI(GitHubClient(settings.write_token or settings.read_token, config.retry,
+                                                api_url=config.api_url))
+        result = run(config, settings, checker, commits, target_api=target_api)
     except Exception as exc:  # last-resort safety net: never crash without a report
         log.exception("Unexpected error")
         result = RunResult(Outcome.FAILED, f"Unexpected error, no automatic push performed: {redact(str(exc))}",

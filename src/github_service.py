@@ -65,6 +65,11 @@ class TransientError(GitHubError):
     """Network failure or 5xx that persisted through every retry."""
 
 
+class AmbiguousWriteError(GitHubError):
+    """A write request may or may not have been applied (timeout, network
+    error or 5xx). Never retried blindly: the caller must reconcile."""
+
+
 # --------------------------------------------------------------------------
 # Transport
 # --------------------------------------------------------------------------
@@ -82,15 +87,31 @@ class HttpResponse:
         return json.loads(self.body.decode("utf-8"))
 
 
-Transport = Callable[[str, str, Mapping[str, str], float], HttpResponse]
+Transport = Callable[..., HttpResponse]  # (method, url, headers, timeout[, body])
 
 NETWORK_ERRORS = (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, http.client.HTTPException)
 
 
-def urllib_transport(method: str, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse:
-    request = urllib.request.Request(url, method=method, headers=dict(headers))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would follow redirects to ANY host and copy the Authorization
+    header along. Redirects are returned to the client instead, which only
+    follows them to the configured API host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 3
+
+
+def urllib_transport(
+    method: str, url: str, headers: Mapping[str, str], timeout: float, body: Optional[bytes] = None
+) -> HttpResponse:
+    request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (https only)
+        with _OPENER.open(request, timeout=timeout) as response:  # noqa: S310 (https only)
             return HttpResponse(
                 response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
             )
@@ -154,8 +175,10 @@ class GitHubClient:
         }
 
     def _url(self, path_or_url: str, params: Optional[Mapping[str, Any]] = None) -> str:
-        if path_or_url.startswith("https://"):
+        if "://" in path_or_url:
             url = path_or_url
+            if not url.startswith("https://"):
+                raise GitHubError(f"Refusing non-HTTPS URL: {url.split('?')[0]}")
         else:
             url = f"{self._api_url}/{path_or_url.lstrip('/')}"
         if urllib.parse.urlsplit(url).netloc != self._api_host:
@@ -194,7 +217,15 @@ class GitHubClient:
             return -1.0
         return None
 
-    def request(self, path_or_url: str, params: Optional[Mapping[str, Any]] = None) -> HttpResponse:
+    def _redirect_target(self, response: HttpResponse, url: str, hops: int) -> str:
+        location = response.headers.get("location")
+        if not location or hops >= MAX_REDIRECTS:
+            raise GitHubError(f"Unfollowable redirect (HTTP {response.status}) from {url.split('?')[0]}", response.status)
+        target = urllib.parse.urljoin(url, location)
+        self._url(target)  # raises unless https and the configured API host
+        return target
+
+    def request(self, path_or_url: str, params: Optional[Mapping[str, Any]] = None, _hops: int = 0) -> HttpResponse:
         url = self._url(path_or_url, params)
         display = url.split("?")[0]
         attempts = self._retry.max_attempts
@@ -214,9 +245,11 @@ class GitHubClient:
             status = response.status
             if 200 <= status < 300:
                 return response
+            if status in REDIRECT_CODES:
+                return self.request(self._redirect_target(response, url, _hops), None, _hops + 1)
             if status == 401:
                 raise AuthenticationError(
-                    "GitHub rejected the read token (401). It is invalid, expired or revoked.", status
+                    "GitHub rejected the token (401). It is invalid, expired or revoked.", status
                 )
 
             wait = self._rate_limit_wait(response)
@@ -248,6 +281,33 @@ class GitHubClient:
 
             raise GitHubError(f"Unexpected HTTP {status} for {display}", status)
         raise TransientError(f"GitHub request failed ({last_error})")  # pragma: no cover
+
+    def write(self, method: str, path: str, payload: Mapping[str, Any]) -> HttpResponse:
+        """Send a single non-idempotent request. No automatic retry, no
+        redirect following. Raises AmbiguousWriteError when the outcome is
+        unknown and GitHubError (with status) when GitHub definitely refused."""
+        url = self._url(path)
+        display = url.split("?")[0]
+        headers = dict(self._headers(), **{"Content-Type": "application/json"})
+        body = json.dumps(payload).encode("utf-8")
+        self.request_count += 1
+        try:
+            response = self._transport(method, url, headers, self._retry.request_timeout_seconds, body)
+        except NETWORK_ERRORS as exc:
+            raise AmbiguousWriteError(f"{method} {display}: no response ({exc.__class__.__name__}); outcome unknown") from exc
+        status = response.status
+        if 200 <= status < 300:
+            return response
+        if status == 401:
+            raise AuthenticationError("GitHub rejected the write token (401).", status)
+        if status >= 500 or status == 408:
+            raise AmbiguousWriteError(f"{method} {display}: HTTP {status}; outcome unknown", status)
+        message = ""
+        try:
+            message = str((response.json() or {}).get("message", ""))[:200]
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            pass
+        raise GitHubError(f"{method} {display} refused with HTTP {status}: {message}", status)
 
     def get_json(self, path: str, params: Optional[Mapping[str, Any]] = None) -> Any:
         response = self.request(path, params)
