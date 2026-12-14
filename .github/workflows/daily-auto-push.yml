@@ -1,0 +1,61 @@
+name: GitStreak Daily Auto-Push
+
+on:
+  schedule:
+    # 11:30 PM Asia/Manila (UTC+8, no daylight saving) == 15:30 UTC.
+    # Keep config.json "schedule" in sync if you change this.
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: show the decision without committing or pushing"
+        type: boolean
+        default: true
+
+# Nothing by default; the job below asks only for what it needs.
+permissions: {}
+
+# Never run two GitStreak jobs at once. A second run waits instead of
+# cancelling the first; the idempotency check then makes it a no-op.
+concurrency:
+  group: gitstreak-daily-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  gitstreak:
+    name: Check today's pushes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # The built-in GITHUB_TOKEN writes ONLY to this repository.
+      # Reading your activity uses the separate GITSTREAK_READ_TOKEN secret.
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0          # full history for fast-forward and duplicate checks
+          persist-credentials: true  # lets git push with GITHUB_TOKEN
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run GitStreak
+        env:
+          GITSTREAK_READ_TOKEN: ${{ secrets.GITSTREAK_READ_TOKEN }}
+          GITSTREAK_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: python -m src.main --repo .
+
+      - name: Upload run log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitstreak-run-${{ github.run_id }}-${{ github.run_attempt }}
+          path: logs/runs/*.json
+          if-no-files-found: ignore
+          retention-days: 30

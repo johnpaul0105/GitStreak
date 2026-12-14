@@ -1,0 +1,37 @@
+{
+  "$comment": "GitStreak settings. No secrets here - tokens live in GitHub Actions secrets. See README 'Configuration'.",
+  "timezone": "Asia/Manila",
+  "schedule": {
+    "hour": 23,
+    "minute": 30,
+    "early_tolerance_minutes": 120
+  },
+  "monitoring": {
+    "policy": "conservative",
+    "repository_scan": true,
+    "max_event_pages": 3,
+    "max_repository_pages": 10,
+    "max_activity_pages": 3,
+    "qualifying_activity_types": ["push", "force_push", "branch_creation", "pr_merge"],
+    "excluded_repositories": [],
+    "bot_login_suffixes": ["[bot]"]
+  },
+  "commit": {
+    "branch": "",
+    "remote": "origin",
+    "record_directory": "logs/daily",
+    "message_template": "chore: automated daily maintenance [{date}]",
+    "author_name": "github-actions[bot]",
+    "author_email": "41898282+github-actions[bot]@users.noreply.github.com",
+    "committer_name": "github-actions[bot]",
+    "committer_email": "41898282+github-actions[bot]@users.noreply.github.com"
+  },
+  "retry": {
+    "max_attempts": 4,
+    "base_delay_seconds": 2,
+    "max_delay_seconds": 60,
+    "request_timeout_seconds": 20
+  },
+  "fail_on_inconclusive": true,
+  "api_url": "https://api.github.com"
+}
