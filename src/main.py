@@ -38,6 +38,7 @@ from .activity_checker import ActivityChecker, ActivityReport, CheckStatus
 from .commit_manager import CommitManager, CommitResult, GitError, PushRejectedError
 from .config import Config, ConfigError, RuntimeSettings, load_config, load_runtime_settings, read_dotenv
 from .github_service import GitHubClient
+from .email_notifier import write_payload
 from .multi_repo import MultiRepoRun
 from .target_writer import TargetAPI
 from .logger import actions_annotation, get_logger, redact, register_secret, setup_logging
@@ -63,6 +64,9 @@ class RunResult:
     started_at_utc: str
     target_date: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
+    # Verified-update facts for e-mail; deliberately excluded from to_dict()
+    # so private names never reach run logs or artifacts.
+    notification: Optional[Dict[str, Any]] = None
 
     def exit_code(self, fail_on_inconclusive: bool) -> int:
         if self.outcome is Outcome.FAILED:
@@ -179,7 +183,9 @@ def run(
         return finish(Outcome.SKIPPED, target.reason)
 
     if config.multi_repository.enabled:
-        outcome, message = MultiRepoRun(config, settings, checker, commits, target_api, now, result.details).run(day)
+        multi = MultiRepoRun(config, settings, checker, commits, target_api, now, result.details)
+        outcome, message = multi.run(day)
+        result.notification = multi.notification
         return finish(Outcome(outcome), message)
 
     # 2. Repository ready and up to date with the remote?
@@ -285,6 +291,13 @@ def _commit_and_push(config, settings, commits, report, branch, message, result,
             f"Push of {commit.sha[:10]} could not be verified on {commits.remote}/{branch}. Check the repository.",
         )
     result.details["push_verified"] = True
+    result.notification = {
+        "kind": "success", "mode": "single_repository", "repository": settings.repository or "(local repository)",
+        "alias": None, "private": False, "branch": branch, "path": commit.record_path, "commit_sha": commit.sha,
+        "operation_id": result.execution_id, "selection": None,
+        "personal_push_count": report.personal_push_count,
+        "verified_at_utc": now().astimezone(timezone.utc).isoformat(timespec="seconds"),
+    }
     return finish(Outcome.SUCCESS, f"Automated maintenance commit {commit.sha[:10]} pushed to {branch} and verified.")
 
 
@@ -356,11 +369,19 @@ def render_summary(result: RunResult) -> str:
     return redact("\n".join(lines)) + "\n"
 
 
-def emit_outputs(result: RunResult, settings: Optional[RuntimeSettings], runs_dir: Path) -> None:
+def emit_outputs(result: RunResult, settings: Optional[RuntimeSettings], runs_dir: Path,
+                 config: Optional[Config] = None) -> None:
     log = get_logger("main")
     path = write_run_log(result, runs_dir)
     if path:
         log.info("Run log written to %s", path)
+    payload_path = os.environ.get("GITSTREAK_NOTIFICATION_FILE")
+    if payload_path and config is not None:
+        # Hand-off file for the separate notification step (not uploaded).
+        try:
+            write_payload(Path(payload_path), result.to_dict(), result.notification, config, os.environ)
+        except OSError as exc:
+            log.warning("Could not write the notification hand-off file: %s", exc.__class__.__name__)
     if settings and settings.step_summary_path:
         try:
             with open(settings.step_summary_path, "a", encoding="utf-8") as fh:
@@ -437,7 +458,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            build_execution_id(settings, started), settings.trigger, settings.dry_run,
                            started.isoformat(timespec="seconds"))
 
-    emit_outputs(result, settings, runs_dir)
+    emit_outputs(result, settings, runs_dir, config)
     log.info("%s", result.headline)
     print(result.headline)
     return result.exit_code(config.fail_on_inconclusive)

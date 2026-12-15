@@ -56,6 +56,7 @@ src/main.py ── decision engine ───────────────
 | `src/config.py` | Strict validation of `config.json` and environment variables |
 | `src/logger.py` | Logging that scrubs tokens from every line |
 | `src/multi_repo.py` | v2: target eligibility, selection, controller-state reservation, recovery |
+| `src/email_notifier.py` | v2.1: optional e-mail notifications (smtplib over TLS), run as a separate workflow step |
 | `src/target_writer.py` | v2: Contents API writes (no clone), maintenance file and README block builders |
 
 **Changes from the suggested structure, and why**
@@ -191,6 +192,7 @@ for 23:30. Scheduled runs are never dry runs.
 | `retry.*` | 4 attempts, 2 s base, 60 s max | Backoff for network, 5xx and rate limits |
 | `fail_on_inconclusive` | `true` | Exit code 2 on INCONCLUSIVE so GitHub e-mails you |
 | `multi_repository.*` | disabled | v2 multi-repository mode, see section 6 |
+| `email_notifications.*` | disabled | v2.1 e-mail notifications, see section 7 |
 
 Unknown keys and invalid values are rejected before anything runs.
 
@@ -360,7 +362,115 @@ to see them, then rebase (`git pull --rebase`) or push them first.
 * `[skip ci]` is added to the commit body (set `skip_ci` to `false` to
   remove it) so the update doesn't trigger the target's workflows.
 
-## 7. Run locally
+## 7. E-mail notifications (v2.1, optional)
+
+GitStreak can e-mail you when a maintenance update is **verified on the
+target branch**. Optionally it can also e-mail you when a run fails. It uses
+Python's standard library (`smtplib` over TLS on port 465) and Gmail. Nothing
+else is installed.
+
+| Situation | E-mail |
+| --- | --- |
+| Update pushed and verified (single-repo or multi-repo) | Success (if `notify_on_success`, default on) |
+| An earlier run's update recovered and recorded | Success, marked *recovered*, with no commit SHA (none is invented) |
+| Target verified, but recording it in this repo failed | Warning, clearly **not** a full success (if `notify_on_failure`) |
+| FAILED / INCONCLUSIVE / UNCERTAIN | Failure notice (if `notify_on_failure`, default off) |
+| Dry run, personal push, already done today | Never |
+
+A success e-mail contains:
+* the date and time in Asia/Manila
+* the repository, branch and updated file
+* the number of personal pushes detected
+* the selection strategy (multi-repo mode)
+* the verified commit SHA and a link to it
+* the operation ID
+* a link to the workflow run
+* a note that the commit is bot-authored
+
+Private target names, branches and commit links are replaced with the alias
+unless you set `include_private_details` to `true`. That setting affects only
+the e-mail; run logs and artifacts never contain them.
+
+### 1. Create a Gmail app password
+
+Use a **dedicated sender account**, for example a new Gmail address used only
+for notifications. GitStreak refuses anything that is not a 16-letter app
+password, so a normal Gmail password won't work.
+
+1. Sign in to the sender account and open **Google Account → Security**.
+2. Turn on **2-Step Verification**. App passwords require it.
+3. Open **App passwords** (search for it at the top of the Google Account
+   page). Create one named `GitStreak` and copy the 16 letters. Spaces don't
+   matter.
+
+### 2. Add three GitHub secrets
+
+In this repository: Settings → Secrets and variables → Actions → New
+repository secret.
+
+| Secret | Value |
+| --- | --- |
+| `GITSTREAK_EMAIL_FROM` | the sender Gmail address |
+| `GITSTREAK_EMAIL_TO` | where to send; up to 10 addresses separated by commas |
+| `GITSTREAK_EMAIL_APP_PASSWORD` | the 16-letter app password |
+
+The secrets go only to the two notification steps in the workflow. The
+GitStreak step, which holds the GitHub tokens, never sees them, and target
+repositories never see them.
+
+### 3. Turn it on in `config.json`
+
+```json
+"email_notifications": {
+  "enabled": true,
+  "notify_on_success": true,
+  "notify_on_failure": false,
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "timeout_seconds": 20,
+  "include_private_details": false
+}
+```
+
+Commit and push the change.
+
+### 4. Send a test e-mail
+
+Actions → GitStreak Daily Auto-Push → Run workflow → tick
+**send_test_email** → Run workflow. That run sends one message labelled
+`[GitStreak TEST]` and does nothing else: no activity check, no commits, no
+pushes. Test mode works even before `enabled` is `true`. Ordinary dry runs
+never send e-mail.
+
+To send a test e-mail locally (PowerShell, from the repository folder, with
+the three values in `.env`):
+
+```powershell
+.\.venv\Scripts\python.exe -m src.email_notifier --test
+```
+
+### How duplicates are avoided
+
+* A success e-mail is sent only by the run that recorded the verified update:
+  * Single-repo mode: the run that pushed and verified the daily record.
+  * Multi-repo mode: the run whose `completed` controller commit landed.
+* Reruns find the day already completed and send nothing. No extra commits
+  are made to track e-mails, and the state files are unchanged.
+* Each message is submitted at most once. If the connection drops while the
+  message is being handed over, the status is `uncertain` and the message is
+  **not** resent.
+* SMTP cannot guarantee exactly-once delivery. "Accepted by the server" does
+  not prove that the message reached an inbox.
+* If `notify_on_failure` is on, a bookkeeping warning may be followed by a
+  *recovered* e-mail the next day. These are two different messages about the
+  same operation.
+
+Mail problems never undo commits or change GitStreak's result. The
+notification step always exits successfully and writes its own status
+(`sent`, `skipped`, `not_configured`, `failed` or `uncertain`) to the run
+summary, without addresses or passwords.
+
+## 8. Run locally
 
 Python 3.10+ and Git are required.
 
@@ -380,7 +490,7 @@ checkout:
 Leave out `--dry-run` only if you really want a local run to commit and push
 with your own Git credentials.
 
-## 8. Tests
+## 9. Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
@@ -399,7 +509,7 @@ and the controller update, competing runs, midnight, README marker safety,
 privacy, ambiguous writes, malformed API data, redirect safety and push
 de-duplication.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Message | Fix |
 | --- | --- |
@@ -415,11 +525,17 @@ de-duplication.
 | `No eligible target repository` | Read the targets table in the run summary: fork, archived, protected, not accessible or third-party |
 | `UNCERTAIN - Write outcome unknown` | Just rerun later. It reconciles the same target and never writes twice |
 | `Today's reserved target is no longer in the allowlist` | Put it back, or wait until tomorrow |
+| `E-mail notification: not_configured - missing secret(s)` | Add the three `GITSTREAK_EMAIL_*` secrets (section 7) |
+| `... must be a 16-letter Google app password` | Create an app password; normal Gmail passwords are refused |
+| `E-mail notification: failed - SMTP login rejected` | Wrong or revoked app password, or 2-Step Verification was turned off |
+| `E-mail notification: uncertain` | The connection dropped mid-send. Check your inbox; GitStreak never resends |
+| `E-mail notification: skipped - e-mail notifications are disabled` | Set `email_notifications.enabled` to `true` |
+| No e-mail but status `sent` | Check spam and filters; the server accepted the message |
 
-## 10. Roadmap
+## 11. Roadmap
 
-Phase 1 is core automation. v2 (this) adds multi-repository mode and
-reliability fixes. Next phases: 2 webhooks and better
+Phase 1 is core automation. v2 adds multi-repository mode and
+reliability fixes; v2.1 (this) adds optional e-mail notifications. Next phases: 2 webhooks and better
 detection, 3 a web dashboard, 4 analytics, 5 notifications, 6 multi-account
 support. The activity sources sit behind a small client interface, and the
 outcome and report objects are plain JSON, so later phases can add sources,

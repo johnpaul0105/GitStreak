@@ -205,6 +205,21 @@ This needs a server or serverless endpoint, so it is out of scope for Phase 1.
   personal access token, GitHub still records your account as the pusher in
   the target's push log. A GitHub App installation token avoids that.
 
+## 9. E-mail notifications
+
+* Mail is driven by the structured result, never by exit codes or log text.
+  A success e-mail needs both outcome `SUCCESS` and verified-update facts
+  from the run that recorded the update.
+* Duplicate suppression reuses the existing idempotency, without new state or
+  commits. Only one run can create a day's single-repo record or land a
+  multi-repo `completed` commit, so only that run sends the success e-mail.
+* Delivery is at most once per run. A failure during submission is
+  `uncertain` and not retried. SMTP cannot guarantee exactly-once delivery,
+  and acceptance by the server does not prove inbox delivery.
+* The e-mail secrets go only to the notifier steps. The hand-off file lives in
+  `$RUNNER_TEMP` and is never uploaded, and it already applies the privacy
+  redaction.
+
 ## Sources
 
 * REST API, activity events: https://docs.github.com/en/rest/activity/events

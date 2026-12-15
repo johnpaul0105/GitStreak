@@ -44,5 +44,14 @@
       "johnpaul0105/Calculator-of-water-bill",
       "johnpaul0105/LMS"
     ]
+  },
+  "email_notifications": {
+    "enabled": false,
+    "notify_on_success": true,
+    "notify_on_failure": false,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "timeout_seconds": 20,
+    "include_private_details": false
   }
 }

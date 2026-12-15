@@ -213,6 +213,10 @@ class MultiRepoRun:
         self.details = details
         self.log = get_logger("multi")
         self.writes = (not settings.dry_run) and settings.allow_cross_repo_writes
+        # Facts about a VERIFIED target update, for e-mail notification only.
+        # Kept in memory (never in the run log) because they may name a
+        # private repository.
+        self.notification: Optional[Dict[str, Any]] = None
 
     # -- entry -------------------------------------------------------------
 
@@ -480,10 +484,23 @@ class MultiRepoRun:
             return f"chore(gitstreak): record completed maintenance [{self.day.isoformat()}]"
         if commit_sha:
             self.details["target_commit"] = commit_sha if not info.private else "<redacted>"
+        report = getattr(self, "report", None)
+        facts = {
+            "mode": "multi_repository", "repository": info.config.repository, "alias": info.alias,
+            "private": info.private, "branch": info.branch, "path": self.mr.path_for(info.config),
+            "commit_sha": commit_sha,  # None when recovered: never fabricated
+            "operation_id": self.op_id, "selection": self.mr.selection,
+            "personal_push_count": report.personal_push_count if report else None,
+            "verified_at_utc": self.now().astimezone(timezone.utc).isoformat(timespec="seconds"),
+        }
         try:
             self.store.update(mutate, self.day)
         except GitError as exc:
+            self.notification = dict(facts, kind="bookkeeping_warning")
             return "FAILED", (f"Target {info.display} was updated and verified, but completion could not be recorded "
                               f"({exc}). Rerun: it will reconcile and record it without writing again.")
+        # Only the run that records completion (a unique, fast-forward-only
+        # controller commit) gets here, so reruns never e-mail twice.
+        self.notification = dict(facts, kind="recovered" if recovered else "success")
         word = "recovered and recorded" if recovered else "pushed and verified"
         return "SUCCESS", f"Maintenance update for {info.display} {word} (operation {self.op_id})."

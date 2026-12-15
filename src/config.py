@@ -127,6 +127,20 @@ class MultiRepoConfig:
 
 
 @dataclass(frozen=True)
+class EmailConfig:
+    """Optional e-mail notifications. Addresses and the SMTP app password are
+    never configured here: they come from GitHub Actions secrets."""
+
+    enabled: bool = False
+    notify_on_success: bool = True
+    notify_on_failure: bool = False
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465  # implicit TLS (SMTP over SSL)
+    timeout_seconds: int = 20
+    include_private_details: bool = False
+
+
+@dataclass(frozen=True)
 class RetryConfig:
     max_attempts: int = 4
     base_delay_seconds: float = 2.0
@@ -144,6 +158,7 @@ class Config:
     fail_on_inconclusive: bool = True
     api_url: str = "https://api.github.com"
     multi_repository: MultiRepoConfig = field(default_factory=MultiRepoConfig)
+    email_notifications: EmailConfig = field(default_factory=EmailConfig)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -383,6 +398,26 @@ def _parse_multi(data: Mapping[str, Any]) -> MultiRepoConfig:
     )
 
 
+def _parse_email(data: Mapping[str, Any]) -> EmailConfig:
+    sec = "email_notifications"
+    _check_keys(sec, data, tuple(EmailConfig.__dataclass_fields__))
+    d = EmailConfig()
+    host = _str(sec, "smtp_host", data.get("smtp_host", d.smtp_host)).strip().lower()
+    if not re.match(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", host):
+        raise ConfigError(f"'{sec}.smtp_host' must be a host name such as smtp.gmail.com")
+    return EmailConfig(
+        enabled=_bool(sec, "enabled", data.get("enabled", d.enabled)),
+        notify_on_success=_bool(sec, "notify_on_success", data.get("notify_on_success", d.notify_on_success)),
+        notify_on_failure=_bool(sec, "notify_on_failure", data.get("notify_on_failure", d.notify_on_failure)),
+        smtp_host=host,
+        smtp_port=_int(sec, "smtp_port", data.get("smtp_port", d.smtp_port), 1, 65535),
+        timeout_seconds=_int(sec, "timeout_seconds", data.get("timeout_seconds", d.timeout_seconds), 1, 120),
+        include_private_details=_bool(
+            sec, "include_private_details", data.get("include_private_details", d.include_private_details)
+        ),
+    )
+
+
 def _parse_retry(data: Mapping[str, Any]) -> RetryConfig:
     _check_keys("retry", data, tuple(RetryConfig.__dataclass_fields__))
     d = RetryConfig()
@@ -406,7 +441,7 @@ def parse_config(data: Mapping[str, Any]) -> Config:
     _check_keys(
         "config", data,
         ("$comment", "timezone", "schedule", "monitoring", "commit", "retry", "fail_on_inconclusive", "api_url",
-         "multi_repository"),
+         "multi_repository", "email_notifications"),
     )
     d = Config()
     tz = validate_timezone(_str("config", "timezone", data.get("timezone", d.timezone)))
@@ -424,6 +459,7 @@ def parse_config(data: Mapping[str, Any]) -> Config:
         ),
         api_url=api_url,
         multi_repository=_parse_multi(data.get("multi_repository", {})),
+        email_notifications=_parse_email(data.get("email_notifications", {})),
     )
 
 

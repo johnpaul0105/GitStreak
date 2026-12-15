@@ -305,11 +305,13 @@ def test_midnight_before_write_skips(git_repos):
 
 
 class FailingCompletion(CommitManager):
-    pushes = 0
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pushes = 0  # per instance, so tests cannot leak state into each other
 
     def push(self, branch):
-        FailingCompletion.pushes += 1
-        if FailingCompletion.pushes == 2:  # 1 = reservation, 2 = completion
+        self.pushes += 1
+        if self.pushes == 2:  # 1 = reservation, 2 = completion
             raise PushRejectedError("network went away", "other")
         super().push(branch)
 

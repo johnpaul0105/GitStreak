@@ -11,6 +11,10 @@ on:
         description: "Dry run: show the decision without committing or pushing"
         type: boolean
         default: true
+      send_test_email:
+        description: "Only send a labelled test e-mail (no activity check, no commits, no pushes)"
+        type: boolean
+        default: false
 
 # Nothing by default; the job below asks only for what it needs.
 permissions: {}
@@ -48,6 +52,7 @@ jobs:
       # The only step that sees secrets. Target repositories are never cloned or
       # executed; they are changed through the GitHub Contents API.
       - name: Run GitStreak
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.send_test_email) }}
         env:
           GITSTREAK_READ_TOKEN: ${{ secrets.GITSTREAK_READ_TOKEN }}
           # Optional, multi-repository mode only: Contents read/write on the
@@ -58,7 +63,28 @@ jobs:
           # else keeps multi-repository runs in dry-run mode.
           GITSTREAK_ALLOW_CROSS_REPO_WRITES: ${{ vars.GITSTREAK_ENABLE_CROSS_REPO_WRITES == 'true' }}
           GITSTREAK_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          # Hand-off for the notification step; under RUNNER_TEMP, never uploaded.
+          GITSTREAK_NOTIFICATION_FILE: ${{ runner.temp }}/gitstreak-notification.json
         run: python -m src.main --repo .
+
+      # E-mail secrets reach ONLY the two steps below, which run GitStreak's own
+      # notifier and never touch Git or target repositories. They always exit 0
+      # in normal runs, so mail problems never change the GitStreak result.
+      - name: Send e-mail notification
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.send_test_email) }}
+        env:
+          GITSTREAK_EMAIL_FROM: ${{ secrets.GITSTREAK_EMAIL_FROM }}
+          GITSTREAK_EMAIL_TO: ${{ secrets.GITSTREAK_EMAIL_TO }}
+          GITSTREAK_EMAIL_APP_PASSWORD: ${{ secrets.GITSTREAK_EMAIL_APP_PASSWORD }}
+        run: python -m src.email_notifier --payload "${{ runner.temp }}/gitstreak-notification.json"
+
+      - name: Send test e-mail
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.send_test_email }}
+        env:
+          GITSTREAK_EMAIL_FROM: ${{ secrets.GITSTREAK_EMAIL_FROM }}
+          GITSTREAK_EMAIL_TO: ${{ secrets.GITSTREAK_EMAIL_TO }}
+          GITSTREAK_EMAIL_APP_PASSWORD: ${{ secrets.GITSTREAK_EMAIL_APP_PASSWORD }}
+        run: python -m src.email_notifier --test
 
       - name: Upload run log
         if: always()
